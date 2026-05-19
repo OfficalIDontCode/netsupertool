@@ -1,0 +1,494 @@
+<#
+.SYNOPSIS
+    NetSuperTool - combined LAN scanner + device identity spoofer.
+
+.DESCRIPTION
+    One menu:
+      1. Scan LAN              - list every device with IP, MAC, name, vendor
+      2. Change identity       - spoof MAC + DHCP hostname with vendor profiles
+      3. Restore identity      - undo any previous spoof
+      4. Exit
+
+    Self-elevates on launch. Saves a state file so restore always works.
+#>
+
+# ----------------------------------------------------------------
+# Self-elevate
+# ----------------------------------------------------------------
+$identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "Re-launching as Administrator..." -ForegroundColor Yellow
+    $scriptPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
+    $invokeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptPath`"")
+    Start-Process -FilePath powershell.exe -ArgumentList $invokeArgs -Verb RunAs
+    exit
+}
+
+# ----------------------------------------------------------------
+# Paths
+# ----------------------------------------------------------------
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$StateFile = Join-Path $ScriptDir 'supertool_state.json'
+$CsvFile   = Join-Path $ScriptDir 'supertool_lastscan.csv'
+
+# ----------------------------------------------------------------
+# Registry paths
+# ----------------------------------------------------------------
+$TcpipParams  = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+$NicClassRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+
+# ----------------------------------------------------------------
+# OUI table - used for both vendor lookup AND for generating
+# vendor-realistic MACs in the spoofer.
+# ----------------------------------------------------------------
+$VendorOuis = [ordered]@{}
+function Register-Vendor {
+    param([string]$Vendor, [string[]]$Ouis)
+    $VendorOuis[$Vendor] = @($Ouis | ForEach-Object { $_.ToUpper() })
+}
+
+Register-Vendor 'Apple'         @('000A27','000D93','0016CB','001B63','001EC2','001F5B','00214F','00254B','00264A','28CFDA','28E14C','3C0754','60C547','64200C','7831C1','98E0D9','A45E60','D8BB2C','F0DBE2','F4F15A')
+Register-Vendor 'Samsung'       @('0007AB','000DE5','001632','001A8A','002399','085A11','181EB0','184617','24DB67','380197','5C0A5B','781FDB','8425DB','9C027A','AC3613','BC1485','C8198F','E8508B','F40E22')
+Register-Vendor 'Intel'         @('001302','001CBF','001F3B','0024D7','1C659D','3413E8','64D4DA','7C7A91','90E2BA','A0A8CD','B46D83','F83441','D850E6','F875A4','8C5577','5CE0C5')
+Register-Vendor 'Microsoft'     @('00125A','001DD8','002248','0050F2','28186F','485D60','60453E','7C1E52','9C7BD2','C83F26','D89EF3','F01DBC')
+Register-Vendor 'Google'        @('001A11','002241','08D4B4','3C5AB4','6CAD3F','94EB2C','A4778A','D4F547','F4F5D8','F8FFC2')
+Register-Vendor 'Amazon'        @('001124','0CDC7E','341387','38F73D','40A36B','44650D','5052D1','68DBF5','747548','847A88','A0D0DC','F8E61A')
+Register-Vendor 'Roku'          @('AC3A7A','B0A737','B83E59','BCD7D4','CC6DA0','D8313C','DC3A5E')
+Register-Vendor 'Sony'          @('0013A9','001A80','30F9ED','54FA3E','5C5D40','7CB21B','845B12','A4C361','D8D43C')
+Register-Vendor 'Nintendo'      @('001656','0017AB','001AE9','0019FD','0022AA','00248D','002709','0CFE45','606BFF','7C1DE2','98B6E9','A4C0E1','B88AEC')
+Register-Vendor 'Huawei'        @('001882','00259E','00465B','0CD6BD','143F66','2C5BB8','4C5499','5C7D5E','78F557','A0F479','D03704','F89A91')
+Register-Vendor 'Xiaomi'        @('0C1DAF','188796','28E31F','3CBD3E','50EC50','648919','7C49EB','98FAE3','9C99A0','AC5A14','C46AB7','F8A45F')
+Register-Vendor 'OnePlus'       @('64A2F9','94652D','C0EEFB','F0B61E')
+Register-Vendor 'LG'            @('001E75','0026E2','0CBC9F','38B4D3','58A2B5','645AED','94358B','98D6F7','C49A02','CC2D8C')
+Register-Vendor 'Lenovo'        @('00215C','244BFE','5C260A','705AB6','9C2A70','C8D9D2','D89EF3','E89D87')
+Register-Vendor 'Dell'          @('001422','001D09','002564','00BD3A','246E96','3417EB','5CF9DD','98E743','A41F72','D481D7','F8B156')
+Register-Vendor 'HP'            @('001083','0016B9','0021F7','0023AE','00306E','308D99','3863BB','5C8A38','6CC217','94572C','9C8E99','B05ADA','D89D67','EC9A74')
+Register-Vendor 'Asus'          @('001321','001E8C','002618','049226','305A3A','382C4A','50465D','60A44C','881314','9C5C8E','AC9E17','BCEE7B','D45D64','F46D04')
+Register-Vendor 'Acer'          @('00027E','001A92','00B0D0','002417','3431C4','5C514F','B05CE5','C0382C','C81F66','D826B9','E4BAD9')
+Register-Vendor 'MSI'           @('00163E','3052CB','40167E','50EBF6','744AA4','D43D7E','D8CB8A','F0761C')
+Register-Vendor 'Realtek'       @('001CC0','0014D1','525400','7C2A31','B05CDA')
+Register-Vendor 'Cisco'         @('000142','0007EB','001839','0024C4','0026CB','048D38','0CD996','405539','78DA6E','F866F2','0023ED')
+Register-Vendor 'Meraki'        @('0018BA','882E5A','F8F005','58A0C7','E0CB4E','C46E1F')
+Register-Vendor 'Netgear'       @('000FB5','001B2F','001E2A','002510','0026F2','20E52A','28C68E','30469A','384CB8','4884C7','4C60DE','6CB0CE','9C3DCF','A040A0','C00378','C40415','DCEF09','E0469A','E84F25','FCFB7E')
+Register-Vendor 'TP-Link'       @('0027CE','005F67','1031DA','1C61B4','1CFA68','3460F9','3C8488','40169F','502B73','5CCFA9','60E327','78A351','7CE2CA','98DAC4','A42BB0','AC15A2','B0BE76','B0BFE5','C006C3','C0C9E3','C46E7B','CC32E5','D8076B','EC086B','F0F249','F4F26D')
+Register-Vendor 'D-Link'        @('001E58','002191','14D64D','1CAFF7','2C5D93','340804','3C1E04','5CD998','78321B','7898E8','84C9B2','90948A','A0AB1B','AC5D10','B8A386','C8BE19','CCB255','EC2280','FC7516')
+Register-Vendor 'Ubiquiti'      @('002722','0418D6','24A43C','44D9E7','687251','782BCB','802AA8','B4FBE4','DC9FDB','E063DA','E4380E','F09FC2','FCECDA')
+Register-Vendor 'Aruba'         @('000B86','24DEC6','40E3D6','6C0B84','9C1C12','94B40F','B86A65','D8C7C8','E04E68','F0CE5B')
+Register-Vendor 'Linksys'       @('001839','002129','0014BF','0018F8','001A70','002354','00256B','60381F','94103E','E83A12')
+Register-Vendor 'Ring'          @('B47C9C','F0455E','FCA13E')
+Register-Vendor 'Sonos'         @('000E58','5CAAFD','94994A','B8E937','F08D27')
+Register-Vendor 'Philips Hue'   @('001788','9CAA1B','EC1BBD')
+Register-Vendor 'Hikvision'     @('001246','283928','40B395','44196F','4C112B','58507B','6C0A0E','98D863','C0511D','C414A8','DCDB48','F84DFC')
+Register-Vendor 'Nest'          @('18B430','64166D','F0D1A9')
+Register-Vendor 'Tesla'         @('4CFCAA','845C93','98ED5C','DC4404','E8AC07')
+Register-Vendor 'Raspberry Pi'  @('B827EB','DCA632','E45F01','28CDC1','D83ADD')
+Register-Vendor 'Espressif'     @('246F28','2C3AE8','3C71BF','4827E2','4C11AE','5453ED','7CDFA1','840D8E','84F3EB','9C9C1F','A020A6','AC0BFB','B4E62D','CCDBA7','E09806','F45EAB','F4CFA2')
+
+# Reverse lookup: OUI -> vendor
+$OuiLookup = @{}
+foreach ($k in $VendorOuis.Keys) {
+    foreach ($o in $VendorOuis[$k]) { $OuiLookup[$o] = $k }
+}
+
+# ----------------------------------------------------------------
+# Spoof profiles - pair MAC pool with realistic hostname templates
+# ----------------------------------------------------------------
+$FirstNames = @('Alex','Jordan','Sam','Taylor','Casey','Morgan','Drew','Avery','Riley','Quinn')
+
+$SpoofProfiles = [ordered]@{
+    Apple    = @{ Names = @('iPhone','iPad','iPad-Pro','MacBook-Pro','MacBook-Air','Mac-mini','{name}s-iPhone','{name}s-MacBook-Pro','{name}s-iPad','Apple-TV-{rand4}'); Desc = 'Apple device (iPhone / Mac / iPad)' }
+    Samsung  = @{ Names = @('Galaxy-S24','Galaxy-S23','Galaxy-Note20','Galaxy-Tab-S9','SM-G991B','SM-A546B','Galaxy-Watch6','SAMSUNG-TV','SmartThings-Hub'); Desc = 'Samsung device (Galaxy phone/tab/TV)' }
+    Intel    = @{ Names = @('DESKTOP-{rand6}','LAPTOP-{rand6}','WIN-{rand6}','PC-{rand6}'); Desc = 'Generic Windows PC' }
+    Cisco    = @{ Names = @('RV340','SG350','AP-{rand4}','MX-{rand4}','Cisco-{rand4}','Meraki-{rand4}'); Desc = 'Cisco / Meraki networking gear' }
+    Roku     = @{ Names = @('Roku-Ultra','Roku-Stick','Roku-{rand4}','Living-Room-TV','Bedroom-Roku'); Desc = 'Roku streaming device' }
+    Nest     = @{ Names = @('Nest-Thermostat','Nest-Cam-{rand4}','Nest-Mini','Nest-Hub'); Desc = 'Google Nest IoT device' }
+    Generic  = @{ Names = @('device-{rand6}','client-{rand6}','host-{rand6}'); Desc = 'Locally-administered random MAC (max compatibility)' }
+}
+
+# ----------------------------------------------------------------
+# Shared helpers
+# ----------------------------------------------------------------
+function New-RandomHex {
+    param([int]$Bytes)
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $Bytes; $i++) {
+        [void]$sb.Append(('{0:X2}' -f (Get-Random -Minimum 0 -Maximum 256)))
+    }
+    return $sb.ToString()
+}
+
+function Format-Mac { param([string]$Mac); return ($Mac -replace '(..)', '$1:').TrimEnd(':') }
+
+function Get-VendorFromMac {
+    param([string]$Mac)
+    if (-not $Mac) { return '' }
+    $clean = ($Mac -replace '[^0-9A-Fa-f]', '').ToUpper()
+    if ($clean.Length -lt 6) { return '' }
+    $oui = $clean.Substring(0, 6)
+    if ($OuiLookup.ContainsKey($oui)) { return $OuiLookup[$oui] }
+    return ''
+}
+
+function New-MacForProfile {
+    param([string]$ProfileName)
+    if ($ProfileName -eq 'Generic') {
+        $first = (Get-Random -Minimum 0 -Maximum 256) -band 0xFE -bor 0x02
+        return ('{0:X2}' -f $first) + (New-RandomHex 5)
+    }
+    $pool = $VendorOuis[$ProfileName]
+    $oui  = $pool | Get-Random
+    return $oui + (New-RandomHex 3)
+}
+
+function Expand-NameTemplate {
+    param([string]$Template)
+    $n = $Template
+    $n = $n -replace '\{rand4\}', (New-RandomHex 2)
+    $n = $n -replace '\{rand6\}', (New-RandomHex 3)
+    $n = $n -replace '\{name\}',  ($FirstNames | Get-Random)
+    return $n
+}
+
+function New-HostnameForProfile {
+    param([string]$ProfileName)
+    Expand-NameTemplate ($SpoofProfiles[$ProfileName].Names | Get-Random)
+}
+
+function Find-AdapterRegistryKey {
+    param([string]$InterfaceGuid)
+    Get-ChildItem $NicClassRoot -ErrorAction SilentlyContinue | ForEach-Object {
+        $netCfg = (Get-ItemProperty -Path $_.PSPath -Name NetCfgInstanceId -ErrorAction SilentlyContinue).NetCfgInstanceId
+        if ($netCfg -eq $InterfaceGuid) { return $_ }
+    } | Select-Object -First 1
+}
+
+function Get-CurrentHostname {
+    $h = Get-ItemProperty -Path $TcpipParams -Name Hostname -ErrorAction SilentlyContinue
+    if ($h) { return $h.Hostname }
+    return $env:COMPUTERNAME
+}
+
+function Restart-AdapterAndRenew {
+    param($Adapter)
+    Write-Host ""
+    Write-Host "Restarting adapter (brief disconnect)..." -ForegroundColor Yellow
+    Disable-NetAdapter -Name $Adapter.Name -Confirm:$false
+    Start-Sleep -Seconds 2
+    Enable-NetAdapter -Name $Adapter.Name -Confirm:$false
+    Start-Sleep -Seconds 3
+    Write-Host "Releasing and renewing DHCP lease..."
+    ipconfig /release $Adapter.Name 2>&1 | Out-Null
+    Start-Sleep -Seconds 1
+    ipconfig /renew   $Adapter.Name 2>&1 | Out-Null
+    Start-Sleep -Seconds 2
+}
+
+function Select-Adapter {
+    $adapters = Get-NetAdapter | Where-Object { $_.Status -ne 'Not Present' } |
+        Sort-Object @{Expression = { if ($_.PhysicalMediaType -like '*802.11*') { 0 } else { 1 } }}, Name
+    if ($adapters.Count -eq 0) { return $null }
+
+    Write-Host ""
+    Write-Host "=== Network Adapters ===" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $adapters.Count; $i++) {
+        $a = $adapters[$i]
+        $tag = if ($a.PhysicalMediaType -like '*802.11*') { '[Wi-Fi] ' }
+               elseif ($a.PhysicalMediaType -like '*Ethernet*') { '[Eth]   ' }
+               else { '[?]     ' }
+        Write-Host ("  {0,2}. {1}{2,-30}  MAC: {3}  ({4})" -f $i, $tag, $a.Name, $a.MacAddress, $a.Status)
+    }
+    Write-Host ""
+    $pick = Read-Host "Pick adapter number"
+    if ($pick -notmatch '^\d+$' -or [int]$pick -ge $adapters.Count) { return $null }
+    return $adapters[[int]$pick]
+}
+
+# ================================================================
+# MODE 1 - LAN SCAN
+# ================================================================
+function Resolve-NetBIOSName {
+    param([string]$Ip)
+    try {
+        $out = nbtstat -A $Ip 2>$null
+        foreach ($line in $out) {
+            if ($line -match '^\s*(\S+)\s+<00>\s+UNIQUE') { return $matches[1] }
+        }
+    } catch {}
+    return $null
+}
+
+function Resolve-DeviceName {
+    param([string]$Ip)
+    $name = Resolve-NetBIOSName $Ip
+    if ($name) { return $name }
+    try {
+        $r = Resolve-DnsName -Name $Ip -ErrorAction SilentlyContinue -QuickTimeout -DnsOnly
+        if ($r) { return ($r.NameHost -replace '\.$','') }
+    } catch {}
+    try {
+        $r = [System.Net.Dns]::GetHostEntry($Ip)
+        if ($r -and $r.HostName) { return $r.HostName }
+    } catch {}
+    return ''
+}
+
+function Invoke-LanScan {
+    $defaultRoute = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+                    Sort-Object RouteMetric | Select-Object -First 1
+    if (-not $defaultRoute) {
+        Write-Host "No default route - not connected to a network." -ForegroundColor Red
+        return
+    }
+    $gateway = $defaultRoute.NextHop
+    $ifIndex = $defaultRoute.ifIndex
+    $adapter = Get-NetAdapter -InterfaceIndex $ifIndex
+    $cfg     = Get-NetIPConfiguration -InterfaceIndex $ifIndex
+    $ipv4    = $cfg.IPv4Address | Select-Object -First 1
+    $myIp    = $ipv4.IPAddress
+    $prefix  = $ipv4.PrefixLength
+    $myMac   = $adapter.MacAddress
+    $parts   = $myIp -split '\.'
+    $subnetBase = "$($parts[0]).$($parts[1]).$($parts[2])"
+
+    Write-Host ""
+    Write-Host "=== LAN Scan ===" -ForegroundColor Cyan
+    Write-Host ("Adapter:  {0} ({1})" -f $adapter.Name, $adapter.PhysicalMediaType)
+    Write-Host ("My IP:    {0}/{1}" -f $myIp, $prefix)
+    Write-Host ("My MAC:   {0}" -f $myMac)
+    Write-Host ("Gateway:  {0}" -f $gateway)
+    Write-Host ""
+
+    Write-Host "Pinging 1..254 on $subnetBase.0/24..." -NoNewline
+    $tasks = New-Object System.Collections.Generic.List[object]
+    for ($i = 1; $i -le 254; $i++) {
+        $ip = "$subnetBase.$i"
+        $p  = New-Object System.Net.NetworkInformation.Ping
+        $tasks.Add([PSCustomObject]@{ Ip = $ip; Task = $p.SendPingAsync($ip, 600) })
+    }
+    foreach ($t in $tasks) { try { [void]$t.Task.Wait(1500) } catch {} }
+    Write-Host " done."
+
+    $arp = Get-NetNeighbor -AddressFamily IPv4 -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue |
+           Where-Object { $_.State -in 'Reachable','Stale','Permanent' -and $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' }
+
+    $devices = @{}
+    foreach ($n in $arp) {
+        if ($n.IPAddress -like "$subnetBase.*") {
+            $devices[$n.IPAddress] = @{ Ip = $n.IPAddress; Mac = ($n.LinkLayerAddress -replace '-', ':').ToUpper() }
+        }
+    }
+    $devices[$myIp] = @{ Ip = $myIp; Mac = $myMac.ToUpper() }
+
+    Write-Host "Resolving hostnames..." -NoNewline
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($d in $devices.Values) {
+        $name   = Resolve-DeviceName $d.Ip
+        $vendor = Get-VendorFromMac $d.Mac
+        $note   = ''
+        if ($d.Ip -eq $gateway) { $note = '<gateway>' }
+        elseif ($d.Ip -eq $myIp) { $note = '<this PC>' }
+        $rows.Add([PSCustomObject]@{
+            Ip     = $d.Ip
+            Mac    = $d.Mac
+            Name   = if ($name)   { $name }   else { '-' }
+            Vendor = if ($vendor) { $vendor } else { '-' }
+            Note   = $note
+        })
+    }
+    Write-Host " done."
+
+    $sorted = $rows | Sort-Object { [int]( ($_.Ip -split '\.')[3] ) }
+
+    Write-Host ""
+    Write-Host "=== Devices on $subnetBase.0/24 ($($sorted.Count) found) ===" -ForegroundColor Cyan
+    Write-Host ""
+    $fmt = "{0,-16} {1,-19} {2,-28} {3,-16} {4}"
+    Write-Host ($fmt -f 'IP','MAC','Name','Vendor','Note') -ForegroundColor White
+    Write-Host ($fmt -f ('-'*16),('-'*19),('-'*28),('-'*16),('-'*10))
+    foreach ($r in $sorted) {
+        $color = if ($r.Note -eq '<gateway>') { 'Yellow' } elseif ($r.Note -eq '<this PC>') { 'Cyan' } else { 'Gray' }
+        $name  = if ($r.Name.Length -gt 28) { $r.Name.Substring(0,25)+'...' } else { $r.Name }
+        Write-Host ($fmt -f $r.Ip, $r.Mac, $name, $r.Vendor, $r.Note) -ForegroundColor $color
+    }
+
+    $sorted | Export-Csv -Path $CsvFile -NoTypeInformation -Encoding UTF8
+    Write-Host ""
+    Write-Host "CSV saved: $CsvFile" -ForegroundColor DarkGray
+}
+
+# ================================================================
+# MODE 2 - IDENTITY SPOOF
+# ================================================================
+function Save-OriginalState {
+    param($Adapter, $RegKeyPath)
+    if (Test-Path $StateFile) {
+        $existing = Get-Content $StateFile -Raw | ConvertFrom-Json
+        if ($existing.InterfaceGuid -eq $Adapter.InterfaceGuid) { return $existing }
+    }
+    $state = [PSCustomObject]@{
+        SavedAt       = (Get-Date).ToString('s')
+        AdapterName   = $Adapter.Name
+        InterfaceGuid = $Adapter.InterfaceGuid
+        OriginalMac   = $Adapter.MacAddress
+        OriginalHost  = Get-CurrentHostname
+        RegKeyPath    = $RegKeyPath
+    }
+    $state | ConvertTo-Json | Out-File -FilePath $StateFile -Encoding UTF8
+    return $state
+}
+
+function Invoke-IdentitySpoof {
+    $adapter = Select-Adapter
+    if (-not $adapter) { Write-Host "Cancelled." -ForegroundColor Red; return }
+    $regKey = Find-AdapterRegistryKey -InterfaceGuid $adapter.InterfaceGuid
+    if (-not $regKey) {
+        Write-Host "Could not locate registry key for $($adapter.Name)." -ForegroundColor Red
+        return
+    }
+
+    Write-Host ""
+    Write-Host "=== Device Profile ===" -ForegroundColor Cyan
+    $profileKeys = @($SpoofProfiles.Keys)
+    for ($i = 0; $i -lt $profileKeys.Count; $i++) {
+        Write-Host ("  {0}. {1,-8} - {2}" -f ($i+1), $profileKeys[$i], $SpoofProfiles[$profileKeys[$i]].Desc)
+    }
+    $customNum = $profileKeys.Count + 1
+    Write-Host ("  {0}. Custom   - Type both MAC and hostname yourself" -f $customNum)
+    Write-Host ""
+    $mode = Read-Host "Pick option"
+    if ($mode -notmatch '^\d+$') { Write-Host "Cancelled." -ForegroundColor Red; return }
+    $idx = [int]$mode
+
+    $newMac = $null; $newHostname = $null
+    if ($idx -ge 1 -and $idx -le $profileKeys.Count) {
+        $profileName = $profileKeys[$idx-1]
+        $newMac      = New-MacForProfile $profileName
+        $newHostname = New-HostnameForProfile $profileName
+        while ($true) {
+            Write-Host ""
+            Write-Host "Generated identity:" -ForegroundColor Cyan
+            Write-Host ("  MAC:      {0}" -f (Format-Mac $newMac)) -ForegroundColor Green
+            Write-Host ("  Hostname: {0}" -f $newHostname) -ForegroundColor Green
+            Write-Host ""
+            Write-Host "  [Enter] accept   [r] re-roll   [n] edit hostname   [m] edit MAC"
+            $choice = Read-Host "Choice"
+            if ($choice -eq 'r') {
+                $newMac      = New-MacForProfile $profileName
+                $newHostname = New-HostnameForProfile $profileName
+            } elseif ($choice -eq 'n') {
+                $newHostname = Read-Host "New hostname"
+            } elseif ($choice -eq 'm') {
+                $c = (Read-Host "MAC (any separator)") -replace '[^0-9A-Fa-f]', ''
+                if ($c.Length -eq 12) { $newMac = $c.ToUpper() } else { Write-Host "Must be 12 hex chars." -ForegroundColor Red }
+            } else { break }
+        }
+    } elseif ($idx -eq $customNum) {
+        $c = (Read-Host "Custom MAC (any separator)") -replace '[^0-9A-Fa-f]', ''
+        if ($c.Length -ne 12) { Write-Host "Bad MAC." -ForegroundColor Red; return }
+        $newMac      = $c.ToUpper()
+        $newHostname = Read-Host "Custom hostname"
+        if ([string]::IsNullOrWhiteSpace($newHostname)) { Write-Host "Bad hostname." -ForegroundColor Red; return }
+    } else {
+        Write-Host "Cancelled." -ForegroundColor Red; return
+    }
+
+    $original = Save-OriginalState -Adapter $adapter -RegKeyPath $regKey.PSPath
+
+    Write-Host ""
+    Write-Host "=== Applying ===" -ForegroundColor Cyan
+    Write-Host ("Adapter:        {0}" -f $adapter.Name)
+    Write-Host ("MAC      {0}  ->  {1}" -f $original.OriginalMac, (Format-Mac $newMac))
+    Write-Host ("Hostname {0}  ->  {1}" -f $original.OriginalHost, $newHostname)
+
+    Set-ItemProperty -Path $regKey.PSPath -Name NetworkAddress -Value $newMac -Type String
+    Set-ItemProperty -Path $TcpipParams   -Name Hostname       -Value $newHostname
+    Set-ItemProperty -Path $TcpipParams   -Name 'NV Hostname'  -Value $newHostname
+
+    Restart-AdapterAndRenew -Adapter $adapter
+
+    $after     = Get-NetAdapter -Name $adapter.Name
+    $afterHost = Get-CurrentHostname
+    $expected  = Format-Mac $newMac
+    Write-Host ""
+    Write-Host "=== Result ===" -ForegroundColor Cyan
+    Write-Host ("MAC:        {0}" -f $after.MacAddress) -ForegroundColor Green
+    Write-Host ("Hostname:   {0}" -f $afterHost)        -ForegroundColor Green
+    if ($after.MacAddress -eq $expected -and $afterHost -eq $newHostname) {
+        Write-Host ""
+        Write-Host "Success. Router will see '$newHostname' / $expected." -ForegroundColor Green
+    } else {
+        if ($after.MacAddress -ne $expected) {
+            Write-Host "WARNING: MAC did not change. Try the Generic profile." -ForegroundColor Yellow
+        }
+        if ($afterHost -ne $newHostname) {
+            Write-Host "WARNING: Hostname not yet visible. May need another DHCP cycle." -ForegroundColor Yellow
+        }
+    }
+}
+
+# ================================================================
+# MODE 3 - RESTORE
+# ================================================================
+function Invoke-Restore {
+    if (-not (Test-Path $StateFile)) {
+        Write-Host "No saved state to restore." -ForegroundColor Red
+        return
+    }
+    $state = Get-Content $StateFile -Raw | ConvertFrom-Json
+    Write-Host ""
+    Write-Host "Restoring:" -ForegroundColor Yellow
+    Write-Host ("  Adapter:   {0}" -f $state.AdapterName)
+    Write-Host ("  MAC ->     {0}" -f $state.OriginalMac)
+    Write-Host ("  Hostname ->{0}" -f $state.OriginalHost)
+
+    Remove-ItemProperty -Path $state.RegKeyPath -Name NetworkAddress -ErrorAction SilentlyContinue
+    Set-ItemProperty   -Path $TcpipParams      -Name Hostname     -Value $state.OriginalHost
+    Set-ItemProperty   -Path $TcpipParams      -Name 'NV Hostname' -Value $state.OriginalHost
+
+    $a = Get-NetAdapter -Name $state.AdapterName -ErrorAction SilentlyContinue
+    if ($a) { Restart-AdapterAndRenew -Adapter $a }
+
+    Remove-Item $StateFile -ErrorAction SilentlyContinue
+    Write-Host ""
+    Write-Host "Restore complete." -ForegroundColor Green
+}
+
+# ================================================================
+# MAIN MENU
+# ================================================================
+function Show-MainMenu {
+    Clear-Host
+    Write-Host ""
+    Write-Host " +---------------------------------------+" -ForegroundColor Cyan
+    Write-Host " |          N E T S U P E R T O O L      |" -ForegroundColor Cyan
+    Write-Host " |      LAN scan + identity spoofer      |" -ForegroundColor Cyan
+    Write-Host " +---------------------------------------+" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  1. Scan LAN"           -ForegroundColor White
+    Write-Host "  2. Change identity"    -ForegroundColor White
+    Write-Host "  3. Restore identity"   -ForegroundColor White
+    Write-Host "  4. Exit"               -ForegroundColor DarkGray
+    Write-Host ""
+    if (Test-Path $StateFile) {
+        $s = Get-Content $StateFile -Raw | ConvertFrom-Json
+        Write-Host (" [state]  adapter={0}  orig MAC={1}  orig host={2}" -f $s.AdapterName, $s.OriginalMac, $s.OriginalHost) -ForegroundColor DarkGray
+        Write-Host ""
+    }
+}
+
+while ($true) {
+    Show-MainMenu
+    $choice = Read-Host "Pick"
+    switch ($choice) {
+        '1' { Invoke-LanScan       ; Write-Host ''; Read-Host 'Press Enter to return to menu' }
+        '2' { Invoke-IdentitySpoof ; Write-Host ''; Read-Host 'Press Enter to return to menu' }
+        '3' { Invoke-Restore       ; Write-Host ''; Read-Host 'Press Enter to return to menu' }
+        '4' { break }
+        default {
+            Write-Host "Invalid choice." -ForegroundColor Red
+            Start-Sleep -Seconds 1
+        }
+    }
+    if ($choice -eq '4') { break }
+}

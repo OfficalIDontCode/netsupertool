@@ -1,0 +1,4 @@
+supertool.exe
+supertool_state.json
+supertool_lastscan.csv
+*.tmp
