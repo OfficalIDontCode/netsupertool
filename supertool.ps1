@@ -28,9 +28,27 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 # ----------------------------------------------------------------
 # Paths
 # ----------------------------------------------------------------
-$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+function Get-ScriptDir {
+    if ($PSScriptRoot) { return $PSScriptRoot }
+    if ($MyInvocation.MyCommand.Path) {
+        $p = Split-Path -Parent $MyInvocation.MyCommand.Path
+        if ($p) { return $p }
+    }
+    # PS2EXE compiled binary path
+    try {
+        $entry = [System.Reflection.Assembly]::GetEntryAssembly()
+        if ($entry -and $entry.Location) { return Split-Path -Parent $entry.Location }
+    } catch {}
+    try {
+        $base = [System.AppDomain]::CurrentDomain.BaseDirectory
+        if ($base) { return $base.TrimEnd('\','/') }
+    } catch {}
+    return (Get-Location).Path
+}
+$ScriptDir = Get-ScriptDir
 $StateFile = Join-Path $ScriptDir 'supertool_state.json'
 $CsvFile   = Join-Path $ScriptDir 'supertool_lastscan.csv'
+$TxtFile   = Join-Path $ScriptDir 'supertool_lastscan.txt'
 
 # ----------------------------------------------------------------
 # Registry paths
@@ -218,19 +236,56 @@ function Resolve-NetBIOSName {
     return $null
 }
 
-function Resolve-DeviceName {
+function Resolve-DnsReverse {
     param([string]$Ip)
-    $name = Resolve-NetBIOSName $Ip
-    if ($name) { return $name }
     try {
         $r = Resolve-DnsName -Name $Ip -ErrorAction SilentlyContinue -QuickTimeout -DnsOnly
         if ($r) { return ($r.NameHost -replace '\.$','') }
     } catch {}
-    try {
-        $r = [System.Net.Dns]::GetHostEntry($Ip)
-        if ($r -and $r.HostName) { return $r.HostName }
-    } catch {}
     return ''
+}
+
+# Spawn nbtstat processes for all IPs in parallel, collect with a global deadline.
+# Sequential nbtstat hangs for tens of seconds when one device firewalls NetBIOS.
+function Get-NetBIOSNamesParallel {
+    param([string[]]$Ips, [int]$DeadlineSec = 3)
+    $procs = @()
+    foreach ($ip in $Ips) {
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName               = 'nbtstat.exe'
+            $psi.Arguments              = "-A $ip"
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError  = $true
+            $psi.UseShellExecute        = $false
+            $psi.CreateNoWindow         = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $procs += [PSCustomObject]@{ Ip = $ip; Proc = $p }
+        } catch {}
+    }
+    $deadline = (Get-Date).AddSeconds($DeadlineSec)
+    foreach ($t in $procs) {
+        $remainingMs = [int](($deadline - (Get-Date)).TotalMilliseconds)
+        if ($remainingMs -lt 50) { $remainingMs = 50 }
+        try { [void]$t.Proc.WaitForExit($remainingMs) } catch {}
+    }
+    $names = @{}
+    foreach ($t in $procs) {
+        if (-not $t.Proc.HasExited) {
+            try { $t.Proc.Kill() } catch {}
+            continue
+        }
+        try {
+            $out = $t.Proc.StandardOutput.ReadToEnd()
+            foreach ($line in ($out -split "`r?`n")) {
+                if ($line -match '^\s*(\S+)\s+<00>\s+UNIQUE') {
+                    $names[$t.Ip] = $matches[1]
+                    break
+                }
+            }
+        } catch {}
+    }
+    return $names
 }
 
 function Invoke-LanScan {
@@ -280,12 +335,17 @@ function Invoke-LanScan {
     }
     $devices[$myIp] = @{ Ip = $myIp; Mac = $myMac.ToUpper() }
 
-    Write-Host "Resolving hostnames..." -NoNewline
+    Write-Host "Resolving hostnames (parallel, max 3s)..." -NoNewline
+    $ips = @($devices.Keys)
+    $nbtNames = Get-NetBIOSNamesParallel -Ips $ips -DeadlineSec 3
+    Write-Host " done."
+
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($d in $devices.Values) {
-        $name   = Resolve-DeviceName $d.Ip
+        $name = $nbtNames[$d.Ip]
+        if (-not $name) { $name = Resolve-DnsReverse $d.Ip }
         $vendor = Get-VendorFromMac $d.Mac
-        $note   = ''
+        $note = ''
         if ($d.Ip -eq $gateway) { $note = '<gateway>' }
         elseif ($d.Ip -eq $myIp) { $note = '<this PC>' }
         $rows.Add([PSCustomObject]@{
@@ -296,25 +356,47 @@ function Invoke-LanScan {
             Note   = $note
         })
     }
-    Write-Host " done."
 
     $sorted = $rows | Sort-Object { [int]( ($_.Ip -split '\.')[3] ) }
 
+    # Build output as a string so console + file get the same thing
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("=== NetSuperTool LAN Scan ===")
+    [void]$sb.AppendLine(("Scanned at: {0}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')))
+    [void]$sb.AppendLine(("Adapter:    {0} ({1})" -f $adapter.Name, $adapter.PhysicalMediaType))
+    [void]$sb.AppendLine(("My IP:      {0}/{1}" -f $myIp, $prefix))
+    [void]$sb.AppendLine(("My MAC:     {0}" -f $myMac))
+    [void]$sb.AppendLine(("Gateway:    {0}" -f $gateway))
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine(("=== Devices on {0}.0/24 ({1} found) ===" -f $subnetBase, $sorted.Count))
+    [void]$sb.AppendLine("")
+    $fmt = "{0,-16} {1,-19} {2,-28} {3,-16} {4}"
+    [void]$sb.AppendLine(($fmt -f 'IP','MAC','Name','Vendor','Note'))
+    [void]$sb.AppendLine(($fmt -f ('-'*16),('-'*19),('-'*28),('-'*16),('-'*10)))
+    foreach ($r in $sorted) {
+        $nameTrim = if ($r.Name.Length -gt 28) { $r.Name.Substring(0,25)+'...' } else { $r.Name }
+        [void]$sb.AppendLine(($fmt -f $r.Ip, $r.Mac, $nameTrim, $r.Vendor, $r.Note))
+    }
+
+    # Console (colored)
     Write-Host ""
     Write-Host "=== Devices on $subnetBase.0/24 ($($sorted.Count) found) ===" -ForegroundColor Cyan
     Write-Host ""
-    $fmt = "{0,-16} {1,-19} {2,-28} {3,-16} {4}"
     Write-Host ($fmt -f 'IP','MAC','Name','Vendor','Note') -ForegroundColor White
     Write-Host ($fmt -f ('-'*16),('-'*19),('-'*28),('-'*16),('-'*10))
     foreach ($r in $sorted) {
         $color = if ($r.Note -eq '<gateway>') { 'Yellow' } elseif ($r.Note -eq '<this PC>') { 'Cyan' } else { 'Gray' }
-        $name  = if ($r.Name.Length -gt 28) { $r.Name.Substring(0,25)+'...' } else { $r.Name }
-        Write-Host ($fmt -f $r.Ip, $r.Mac, $name, $r.Vendor, $r.Note) -ForegroundColor $color
+        $nameTrim = if ($r.Name.Length -gt 28) { $r.Name.Substring(0,25)+'...' } else { $r.Name }
+        Write-Host ($fmt -f $r.Ip, $r.Mac, $nameTrim, $r.Vendor, $r.Note) -ForegroundColor $color
     }
 
-    $sorted | Export-Csv -Path $CsvFile -NoTypeInformation -Encoding UTF8
+    # Persist
+    try { $sb.ToString() | Set-Content -Path $TxtFile -Encoding UTF8 } catch {}
+    try { $sorted | Export-Csv -Path $CsvFile -NoTypeInformation -Encoding UTF8 } catch {}
+
     Write-Host ""
-    Write-Host "CSV saved: $CsvFile" -ForegroundColor DarkGray
+    Write-Host "TXT log:  $TxtFile" -ForegroundColor Green
+    Write-Host "CSV:      $CsvFile" -ForegroundColor DarkGray
 }
 
 # ================================================================
