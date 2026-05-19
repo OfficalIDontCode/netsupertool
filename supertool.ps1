@@ -314,30 +314,134 @@ function Invoke-LanScan {
     Write-Host ("Gateway:  {0}" -f $gateway)
     Write-Host ""
 
-    Write-Host "Pinging 1..254 on $subnetBase.0/24..." -NoNewline
-    $tasks = New-Object System.Collections.Generic.List[object]
-    for ($i = 1; $i -le 254; $i++) {
-        $ip = "$subnetBase.$i"
-        $p  = New-Object System.Net.NetworkInformation.Ping
-        $tasks.Add([PSCustomObject]@{ Ip = $ip; Task = $p.SendPingAsync($ip, 600) })
+    # Multi-method discovery in multiple rounds. ICMP alone misses phones/IoT/TVs
+    # because they silently drop ping. We combine:
+    #   1. ICMP ping        - catches PCs and routers
+    #   2. TCP SYN probes   - forces ARP exchange even when port is closed
+    #   3. SSDP M-SEARCH    - wakes UPnP devices (TVs, NAS, printers, routers)
+    #   4. mDNS queries     - wakes Bonjour devices (Apple, Chromecast, IoT)
+    # All run in parallel and we make 3 full rounds with long waits so even
+    # slow / power-saving devices get caught.
+
+    $tcpPorts = @(80, 443, 22, 8080, 5357, 53, 139, 445, 3389, 5000, 7000, 8009, 62078, 32400, 9100)
+
+    function Send-SsdpProbe {
+        try {
+            $msg = "M-SEARCH * HTTP/1.1`r`nHOST: 239.255.255.250:1900`r`nMAN: `"ssdp:discover`"`r`nMX: 2`r`nST: ssdp:all`r`n`r`n"
+            $b = [Text.Encoding]::ASCII.GetBytes($msg)
+            $u = New-Object System.Net.Sockets.UdpClient
+            $u.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+            $ep = New-Object Net.IPEndPoint ([Net.IPAddress]::Parse('239.255.255.250'), 1900)
+            for ($i = 0; $i -lt 4; $i++) { [void]$u.Send($b, $b.Length, $ep); Start-Sleep -Milliseconds 100 }
+            $u.Close()
+        } catch {}
     }
-    foreach ($t in $tasks) { try { [void]$t.Task.Wait(1500) } catch {} }
-    Write-Host " done."
 
-    $arp = Get-NetNeighbor -AddressFamily IPv4 -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue |
-           Where-Object { $_.State -in 'Reachable','Stale','Permanent' -and $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' }
+    function Send-MdnsProbe {
+        try {
+            $b = [byte[]](
+                0,0, 0,0, 0,1, 0,0, 0,0, 0,0,
+                9,95,115,101,114,118,105,99,101,115,
+                7,95,100,110,115,45,115,100,
+                4,95,117,100,112,
+                5,108,111,99,97,108, 0,
+                0,12, 0,1
+            )
+            $u = New-Object System.Net.Sockets.UdpClient
+            $u.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+            $ep = New-Object Net.IPEndPoint ([Net.IPAddress]::Parse('224.0.0.251'), 5353)
+            for ($i = 0; $i -lt 3; $i++) { [void]$u.Send($b, $b.Length, $ep); Start-Sleep -Milliseconds 100 }
+            $u.Close()
+        } catch {}
+    }
 
-    $devices = @{}
-    foreach ($n in $arp) {
-        if ($n.IPAddress -like "$subnetBase.*") {
-            $devices[$n.IPAddress] = @{ Ip = $n.IPAddress; Mac = ($n.LinkLayerAddress -replace '-', ':').ToUpper() }
+    function Send-IcmpSweep {
+        param([string]$Base)
+        $pings = @()
+        for ($i = 1; $i -le 254; $i++) {
+            $ip = "$Base.$i"
+            $p = New-Object System.Net.NetworkInformation.Ping
+            $pings += [PSCustomObject]@{ Ip = $ip; Task = $p.SendPingAsync($ip, 800) }
         }
+        foreach ($t in $pings) { try { [void]$t.Task.Wait(1200) } catch {} }
     }
-    $devices[$myIp] = @{ Ip = $myIp; Mac = $myMac.ToUpper() }
 
-    Write-Host "Resolving hostnames (parallel, max 3s)..." -NoNewline
+    function Send-TcpProbeSweep {
+        param([string]$Base, [int[]]$Ports)
+        $clients = New-Object System.Collections.Generic.List[object]
+        for ($i = 1; $i -le 254; $i++) {
+            $ip = "$Base.$i"
+            foreach ($port in $Ports) {
+                try {
+                    $tcp = New-Object System.Net.Sockets.TcpClient
+                    $tcp.NoDelay = $true
+                    [void]$tcp.BeginConnect($ip, $port, $null, $null)
+                    $clients.Add($tcp)
+                } catch {}
+            }
+        }
+        return $clients
+    }
+
+    Write-Host "Discovering devices (3 rounds, ~20s)..."
+
+    $accumulated = @{}
+
+    for ($round = 1; $round -le 3; $round++) {
+        Write-Host ("  Round {0}/3..." -f $round) -NoNewline
+
+        Send-SsdpProbe
+        Send-MdnsProbe
+        $tcpClients = Send-TcpProbeSweep -Base $subnetBase -Ports $tcpPorts
+        Send-IcmpSweep -Base $subnetBase
+
+        # Wait for late responders (devices may take seconds to respond)
+        Start-Sleep -Seconds 4
+
+        foreach ($c in $tcpClients) { try { $c.Close() } catch {} }
+
+        # Read ARP after this round
+        Get-NetNeighbor -AddressFamily IPv4 -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -in 'Reachable','Stale','Permanent' -and $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' -and $_.LinkLayerAddress -ne 'FF-FF-FF-FF-FF-FF' } |
+            ForEach-Object {
+                if ($_.IPAddress -like "$subnetBase.*") {
+                    $accumulated[$_.IPAddress] = ($_.LinkLayerAddress -replace '-', ':').ToUpper()
+                }
+            }
+
+        try {
+            foreach ($line in (arp -a 2>$null)) {
+                if ($line -match '^\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F\-]{17})\s+(dynamic|static)') {
+                    $ip2  = $matches[1]
+                    $mac2 = ($matches[2] -replace '-', ':').ToUpper()
+                    if ($ip2 -like "$subnetBase.*" -and $mac2 -ne 'FF:FF:FF:FF:FF:FF' -and $mac2 -ne '00:00:00:00:00:00' -and -not $accumulated.ContainsKey($ip2)) {
+                        $accumulated[$ip2] = $mac2
+                    }
+                }
+            }
+        } catch {}
+
+        Write-Host (" {0} devices so far" -f $accumulated.Count) -ForegroundColor DarkGray
+    }
+
+    Write-Host "Discovery complete." -ForegroundColor Green
+
+    # Convert accumulated ARP entries into the device map, filtering out
+    # network/broadcast/multicast addresses.
+    $devices = @{}
+    foreach ($k in $accumulated.Keys) {
+        if ($k -notlike "$subnetBase.*") { continue }
+        $lastOctet = [int](($k -split '\.')[3])
+        if ($lastOctet -eq 0 -or $lastOctet -eq 255) { continue }
+        $firstOctet = [int](($k -split '\.')[0])
+        if ($firstOctet -ge 224) { continue }
+        $devices[$k] = @{ Ip = $k; Mac = $accumulated[$k] }
+    }
+    $devices[$myIp] = @{ Ip = $myIp; Mac = ($myMac -replace '-', ':').ToUpper() }
+
+    Write-Host ("Resolving hostnames for {0} devices (parallel, max 5s)..." -f $devices.Count) -NoNewline
     $ips = @($devices.Keys)
-    $nbtNames = Get-NetBIOSNamesParallel -Ips $ips -DeadlineSec 3
+    $nbtNames = Get-NetBIOSNamesParallel -Ips $ips -DeadlineSec 5
     Write-Host " done."
 
     $rows = New-Object System.Collections.Generic.List[object]
