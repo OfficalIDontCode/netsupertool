@@ -497,24 +497,37 @@ function Invoke-LanScan {
         return $clients
     }
 
-    Write-Host "Discovering devices (3 rounds, ~20s)..."
+    Write-Host ""
+    Write-Host "=== Deep Scan Mode (5 minutes) ===" -ForegroundColor Cyan
+    Write-Host "Running continuous probes for 300 seconds to catch every device,"
+    Write-Host "including phones in deep sleep, smart bulbs that only check in periodically,"
+    Write-Host "and devices that join/leave the network during the window."
+    Write-Host ""
 
     $accumulated = @{}
+    $scanStart   = Get-Date
+    $deadline    = $scanStart.AddSeconds(300)
+    $round       = 0
 
-    for ($round = 1; $round -le 3; $round++) {
-        Write-Host ("  Round {0}/3..." -f $round) -NoNewline
+    while ((Get-Date) -lt $deadline) {
+        $round++
+        $roundStart = Get-Date
 
+        # Fire all probes in parallel
         Send-SsdpProbe
         Send-MdnsProbe
         $tcpClients = Send-TcpProbeSweep -Base $subnetBase -Ports $tcpPorts
         Send-IcmpSweep -Base $subnetBase
 
-        # Wait for late responders (devices may take seconds to respond)
-        Start-Sleep -Seconds 4
+        # Wait for late responders. ~6-8s per round = ~40 rounds in 5 min
+        $waitTill = $roundStart.AddSeconds(7)
+        if ($waitTill -gt $deadline) { $waitTill = $deadline }
+        while ((Get-Date) -lt $waitTill) { Start-Sleep -Milliseconds 250 }
 
         foreach ($c in $tcpClients) { try { $c.Close() } catch {} }
 
-        # Read ARP after this round
+        # Snapshot ARP from both kernel neighbor table and `arp -a`
+        $beforeCount = $accumulated.Count
         Get-NetNeighbor -AddressFamily IPv4 -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue |
             Where-Object { $_.State -in 'Reachable','Stale','Permanent' -and $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' -and $_.LinkLayerAddress -ne 'FF-FF-FF-FF-FF-FF' } |
             ForEach-Object {
@@ -522,23 +535,28 @@ function Invoke-LanScan {
                     $accumulated[$_.IPAddress] = ($_.LinkLayerAddress -replace '-', ':').ToUpper()
                 }
             }
-
         try {
             foreach ($line in (arp -a 2>$null)) {
                 if ($line -match '^\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F\-]{17})\s+(dynamic|static)') {
                     $ip2  = $matches[1]
                     $mac2 = ($matches[2] -replace '-', ':').ToUpper()
-                    if ($ip2 -like "$subnetBase.*" -and $mac2 -ne 'FF:FF:FF:FF:FF:FF' -and $mac2 -ne '00:00:00:00:00:00' -and -not $accumulated.ContainsKey($ip2)) {
+                    if ($ip2 -like "$subnetBase.*" -and $mac2 -ne 'FF:FF:FF:FF:FF:FF' -and $mac2 -ne '00:00:00:00:00:00') {
                         $accumulated[$ip2] = $mac2
                     }
                 }
             }
         } catch {}
+        $newThisRound = $accumulated.Count - $beforeCount
 
-        Write-Host (" {0} devices so far" -f $accumulated.Count) -ForegroundColor DarkGray
+        $elapsed   = [int](((Get-Date) - $scanStart).TotalSeconds)
+        $remaining = [int](($deadline - (Get-Date)).TotalSeconds)
+        if ($remaining -lt 0) { $remaining = 0 }
+        $newTag = if ($newThisRound -gt 0) { (" (+{0} new)" -f $newThisRound) } else { "" }
+        Write-Host ("  Round {0,2} | {1,3} devices{2} | elapsed {3,3}s | {4,3}s remaining" -f $round, $accumulated.Count, $newTag, $elapsed, $remaining) -ForegroundColor DarkGray
     }
 
-    Write-Host "Discovery complete." -ForegroundColor Green
+    Write-Host ""
+    Write-Host ("Discovery complete: {0} unique devices in {1} rounds over {2}s." -f $accumulated.Count, $round, [int](((Get-Date) - $scanStart).TotalSeconds)) -ForegroundColor Green
 
     # Convert accumulated ARP entries into the device map, filtering out
     # network/broadcast/multicast addresses.
