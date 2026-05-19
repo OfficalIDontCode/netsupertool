@@ -145,7 +145,121 @@ function Get-VendorFromMac {
     if ($clean.Length -lt 6) { return '' }
     $oui = $clean.Substring(0, 6)
     if ($OuiLookup.ContainsKey($oui)) { return $OuiLookup[$oui] }
+    # Detect locally-administered (randomized) MACs
+    $firstByte = [Convert]::ToInt32($clean.Substring(0, 2), 16)
+    if (($firstByte -band 0x02) -ne 0) { return '(randomized)' }
     return ''
+}
+
+# Download IEEE OUI database for full vendor lookup (~3 MB, cached 30 days)
+function Initialize-OuiDatabase {
+    $cachePath = Join-Path $ScriptDir 'oui.csv'
+    $needs = -not (Test-Path $cachePath)
+    if (-not $needs) {
+        $age = ((Get-Date) - (Get-Item $cachePath).LastWriteTime).TotalDays
+        if ($age -gt 30) { $needs = $true }
+    }
+    if ($needs) {
+        Write-Host "Downloading IEEE OUI database (one-time, ~3 MB)..." -ForegroundColor Yellow
+        try {
+            $orig = [Net.ServicePointManager]::SecurityProtocol
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri 'https://standards-oui.ieee.org/oui/oui.csv' -OutFile $cachePath -UseBasicParsing -TimeoutSec 60
+            [Net.ServicePointManager]::SecurityProtocol = $orig
+            Write-Host "OUI database cached at $cachePath" -ForegroundColor Green
+        } catch {
+            Write-Host "Could not download OUI database: $_" -ForegroundColor Red
+            Write-Host "Falling back to embedded vendor list (limited coverage)." -ForegroundColor DarkYellow
+            return
+        }
+    }
+    try {
+        $rows = Import-Csv -Path $cachePath
+        $loaded = 0
+        foreach ($r in $rows) {
+            $assign = $r.Assignment
+            $name   = $r.'Organization Name'
+            if ($assign -and $name) {
+                $OuiLookup[$assign.ToUpper()] = $name
+                $loaded++
+            }
+        }
+        Write-Host ("Loaded {0} OUI entries." -f $loaded) -ForegroundColor DarkGray
+    } catch {
+        Write-Host "Failed to parse OUI database: $_" -ForegroundColor Red
+    }
+}
+
+# Fetch HTTP titles / Server headers in parallel as another name source.
+# Catches routers, printers, NAS, TVs, anything with a web UI.
+function Get-HttpTitlesParallel {
+    param([string[]]$Ips, [int]$DeadlineSec = 5)
+    Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+    try {
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.ServerCertificateCustomValidationCallback = { $true }
+        $handler.AllowAutoRedirect = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds(2)
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('NetSuperTool/1.0')
+    } catch { return @{} }
+
+    $tasks = @()
+    foreach ($ip in $Ips) {
+        try {
+            $task = $client.GetAsync("http://$ip/", [Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+            $tasks += [PSCustomObject]@{ Ip = $ip; Task = $task }
+        } catch {}
+    }
+
+    $deadline = (Get-Date).AddSeconds($DeadlineSec)
+    foreach ($t in $tasks) {
+        $remainingMs = [int](($deadline - (Get-Date)).TotalMilliseconds)
+        if ($remainingMs -lt 50) { $remainingMs = 50 }
+        try { [void]$t.Task.Wait($remainingMs) } catch {}
+    }
+
+    $titles = @{}
+    foreach ($t in $tasks) {
+        try {
+            if (-not $t.Task.IsCompleted -or $t.Task.IsFaulted -or $t.Task.IsCanceled) { continue }
+            $resp = $t.Task.Result
+            $name = $null
+
+            # Try server header first
+            if ($resp.Headers.Server) {
+                $name = ($resp.Headers.Server | Select-Object -First 1).Product.Name
+            }
+
+            # WWW-Authenticate realm (common on routers/printers)
+            if (-not $name -and $resp.Headers.WwwAuthenticate) {
+                foreach ($auth in $resp.Headers.WwwAuthenticate) {
+                    if ($auth.Parameter -match 'realm="([^"]+)"') { $name = $matches[1]; break }
+                }
+            }
+
+            # Title tag from body (cap body read for speed)
+            if (-not $name -and $resp.Content) {
+                $readTask = $resp.Content.ReadAsStringAsync()
+                if ($readTask.Wait(1000)) {
+                    $body = $readTask.Result
+                    if ($body -and $body.Length -gt 0) {
+                        $head = $body.Substring(0, [Math]::Min(8192, $body.Length))
+                        if ($head -match '(?is)<title[^>]*>([^<]+)</title>') {
+                            $name = $matches[1].Trim() -replace '\s+', ' '
+                        }
+                    }
+                }
+            }
+
+            if ($name -and $name.Length -gt 0) {
+                if ($name.Length -gt 40) { $name = $name.Substring(0, 37) + '...' }
+                $titles[$t.Ip] = $name
+            }
+        } catch {}
+    }
+    try { $client.Dispose() } catch {}
+    return $titles
 }
 
 function New-MacForProfile {
@@ -439,15 +553,21 @@ function Invoke-LanScan {
     }
     $devices[$myIp] = @{ Ip = $myIp; Mac = ($myMac -replace '-', ':').ToUpper() }
 
-    Write-Host ("Resolving hostnames for {0} devices (parallel, max 5s)..." -f $devices.Count) -NoNewline
     $ips = @($devices.Keys)
+
+    Write-Host ("Resolving NetBIOS names for {0} devices..." -f $devices.Count) -NoNewline
     $nbtNames = Get-NetBIOSNamesParallel -Ips $ips -DeadlineSec 5
+    Write-Host " done."
+
+    Write-Host "Fetching HTTP banners (web UIs)..." -NoNewline
+    $httpTitles = Get-HttpTitlesParallel -Ips $ips -DeadlineSec 5
     Write-Host " done."
 
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($d in $devices.Values) {
         $name = $nbtNames[$d.Ip]
         if (-not $name) { $name = Resolve-DnsReverse $d.Ip }
+        if (-not $name) { $name = $httpTitles[$d.Ip] }
         $vendor = Get-VendorFromMac $d.Mac
         $note = ''
         if ($d.Ip -eq $gateway) { $note = '<gateway>' }
@@ -662,6 +782,8 @@ function Show-MainMenu {
         Write-Host ""
     }
 }
+
+Initialize-OuiDatabase
 
 while ($true) {
     Show-MainMenu
